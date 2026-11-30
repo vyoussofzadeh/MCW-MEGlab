@@ -1,0 +1,3 @@
+addpath('/MEG_data/LAB_MEMBERS/Vahab/Github/MCW-MEGlab/MCW_MEGlab_git/Projects/Deeplearning_spike/MEGneto')
+Step10_Build_Reviewer_Event_Validation_Set
+run_Step11_Detector_Level_Reviewer_Final
