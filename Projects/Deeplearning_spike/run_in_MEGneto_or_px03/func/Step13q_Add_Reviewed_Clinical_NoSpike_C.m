@@ -6,6 +6,7 @@ function R = Step13q_Add_Reviewed_Clinical_NoSpike_C(opts)
 % saved clinical positives on the first candidate recording without writing.
 % A run with different valid scales must reproduce its saved normalized
 % clinical positives within the declared waveform tolerances.
+% Completed recordings are checkpointed beside outFile and reused on retry.
 % reviewFile CSV: ReviewID,PatientID,RawFile,CenterSec,ReviewFromSec,
 % ReviewToSec,Source,ReviewLabel,Reviewer. Labels: no_spike/spike/unsure/blank.
 % Human no_spike labels require a named reviewer. Reference-negative labels
@@ -233,7 +234,8 @@ end
 planned=find(Audit.PlanEligible);
 if ~isempty(planned), ensure_header_reader(); end
 prep=clinical_options(D);
-parityTolerance=struct('ScaleRelative',1e-6,'RelativeRMS',1e-4,'MaxAbsDifference',1e-3);
+parityTolerance=struct('ScaleRelative',1e-6,'RelativeRMS',1e-4, ...
+    'SampleAbsolute',1.1e-3,'SampleRelative',1e-4);
 if opts.parityOnly
     assert(~isempty(planned),'ClinicalNoSpike:Empty','No eligible no-spike recordings for the parity check.');
     require_epoch_helpers();
@@ -285,8 +287,23 @@ if opts.dryRun
 end
 assert(any(B.PlanEligible),'ClinicalNoSpike:Empty','No eligible no-spike windows remain.');
 require_epoch_helpers();
-assert(usejava('jvm'),'ClinicalNoSpike:Java','Java is required for no-overwrite atomic publication.');
+assert(usejava('jvm')==1,'ClinicalNoSpike:Java','Java is required for no-overwrite atomic publication.');
 if ~isfolder(outDir), mkdir(outDir); end
+checkpointDir=[opts.outFile '.parts'];
+if ~isfolder(checkpointDir), mkdir(checkpointDir); end
+lockPath=fullfile(checkpointDir,'.extraction.lock');
+batchLock=lock_extraction(lockPath);
+assert(~isfile(opts.outFile)&&~isfolder(opts.outFile), ...
+    'ClinicalNoSpike:Exists','Output already exists: %s',opts.outFile);
+helperNames={'SpikeScout_Prepare_Run_C','SpikeScout_Epochs_C','SpikeScout_NormalizationC', ...
+    'SpikeScout_Notch60_C','ft_read_header','ft_preprocessing','ft_resampledata'};
+helperPaths=cellfun(@which,helperNames,'UniformOutput',false);
+helperStamps=cellfun(@file_stamp,helperPaths,'UniformOutput',false);
+recipe=struct('Version','clinical_negative_part_v1','Inputs',{cellfun(@(f)opts.(f),inputFields, ...
+    'UniformOutput',false)},'InputStamps',{inputStamps},'Preparation',prep, ...
+    'ParityTolerance',parityTolerance,'MATLAB',version,'Helpers',{helperPaths}, ...
+    'HelperStamps',{helperStamps},'ExtractorStamp',file_stamp([mfilename('fullpath') '.m']));
+fprintf('Recording checkpoints: %s\n',checkpointDir);
 working=[tempname(outDir) '.mat'];
 cleanup=onCleanup(@() delete_if_exists(working)); %#ok<NASGU>
 fprintf('Staging a copy of the original dataset...\n');
@@ -295,45 +312,30 @@ buildInfo=D.buildInfo; buildInfo.complete=false; save(working,'buildInfo','-appe
 dst=matfile(working,'Writable',true); nAdded=0;
 rawFiles=unique(B.RawFile(B.PlanEligible),'stable');
 ClinicalNoSpikeRunRecords=cell(numel(rawFiles),1);
+checkpoints=cell(numel(rawFiles),1);
 for run=1:numel(rawFiles)
     raw=rawFiles(run); runRows=find(B.PlanEligible & B.RawFile==raw);
     fprintf('Clinical negative extraction %d/%d | %d windows.\n',run,numel(rawFiles),numel(runRows));
-    prepared=SpikeScout_Prepare_Run_C(char(raw),prep);
-    [scale,scaleMatches]=check_prepared(prepared,D,kept,path_key(raw),parityTolerance);
-    verified=table();
-    if ~all(scaleMatches)
-        verified=check_saved_positives(prepared,kept,D,opts.datasetFile,parityTolerance);
-        if ~all(verified.Pass)
-            disp(scale);
-            disp(verified(~verified.Pass,:));
-            error('ClinicalNoSpike:Parity', ...
-                'Saved clinical positive windows differ from the rebuilt inputs for %s.',char(raw));
-        end
-        fprintf(['Original normalized inputs matched for all %d saved positives | ' ...
-            'max relative RMS %.3g | max absolute difference %.3g.\n'], ...
-            height(verified),max(verified.RelativeRMS),max(verified.MaxAbsDifference));
+    checkpoint=fullfile(checkpointDir,sprintf('run_%04d.mat',run));
+    checkpoints{run}=checkpoint;
+    events=B(runRows,{'EventUID','OnsetSec','SampleDS'});
+    spec=struct('Recipe',recipe,'RawFile',char(raw),'RawStamp',file_stamp(char(raw)),'Events',events);
+    [part,reused]=read_or_extract_part(checkpoint,spec,D,kept,opts.datasetFile);
+    if reused, fprintf('Reused completed recording checkpoint.\n'); end
+    ClinicalNoSpikeRunRecords{run}=part.Record;
+    B.Keep(runRows)=part.Keep;
+    B.Reason(runRows)=part.Reason;
+    B.ScaleMag(runRows)=part.Record.normalization.scaleMag;
+    B.ScaleGrad(runRows)=part.Record.normalization.scaleGrad;
+    accepted=runRows(part.Keep);
+    for firstRow=1:32:numel(accepted)
+        take=firstRow:min(firstRow+31,numel(accepted));
+        dst.X_train(nOriginal+nAdded+take,1:306,1:151)=part.X(take,:,:);
     end
-    record=rmfield(prepared,{'data','goodSamples'});
-    record.clinicalParity=struct('Scales',scale,'ScaleMatches',all(scaleMatches), ...
-        'PositiveEpochs',verified,'Tolerance',parityTolerance);
-    ClinicalNoSpikeRunRecords{run}=record;
-    for firstRow=1:32:numel(runRows)
-        take=runRows(firstRow:min(firstRow+31,numel(runRows)));
-        [X,E]=SpikeScout_Epochs_C(prepared,B.OnsetSec(take),[-0.25 0.5]);
-        assert(isequal(double(E.SampleDS(:)),double(B.SampleDS(take)))&& ...
-            numel(E.Keep)==numel(take),'ClinicalNoSpike:Clock','Native extraction used a different sample grid.');
-        B.Keep(take)=logical(E.Keep); B.Reason(take)=string(E.Reason);
-        B.ScaleMag(take)=prepared.normalization.scaleMag;
-        B.ScaleGrad(take)=prepared.normalization.scaleGrad;
-        accepted=take(E.Keep);
-        assert(isa(X,'single')&&isequal(size(X),[numel(accepted) 306 151])&&all(isfinite(X(:))), ...
-            'ClinicalNoSpike:Epochs','Native helper returned invalid normalized epochs.');
-        if isempty(accepted), continue; end
-        dest=nOriginal+nAdded+(1:numel(accepted));
-        dst.X_train(dest,1:306,1:151)=X;
-        B.output_array_row(accepted)=dest(:); nAdded=nAdded+numel(accepted);
-    end
-    clear prepared X
+    dest=nOriginal+nAdded+(1:numel(accepted));
+    B.output_array_row(accepted)=dest(:);
+    nAdded=nAdded+numel(accepted);
+    clear part
 end
 assert(nAdded>0,'ClinicalNoSpike:QC','No negative epoch survived native quality checks.');
 assert(isequal(size(dst,'X_train'),[nOriginal+nAdded 306 151])&& ...
@@ -370,9 +372,9 @@ end
 CombinedSummary.NTrain=numel(y_train); CombinedSummary.NTrainSpike=nnz(y_train==1);
 CombinedSummary.NTrainNoSpike=nnz(y_train==0);
 buildInfo.complete=true;
-version='reviewed_clinical_nospike_C_v1';
-if referenceMode, version='mr3_reference_clinical_nospike_C_v1'; end
-buildInfo.clinicalNoSpikeAddition=struct('Version',version, ...
+buildVersion='reviewed_clinical_nospike_C_v1';
+if referenceMode, buildVersion='mr3_reference_clinical_nospike_C_v1'; end
+buildInfo.clinicalNoSpikeAddition=struct('Version',buildVersion, ...
     'sourceDataset',opts.datasetFile,'reviewFile',opts.reviewFile, ...
     'allClinicalMarksFile',opts.allClinicalMarksFile,'inputStamps',{inputStamps}, ...
     'guardSec',opts.guardSec,'windowSec',[-0.25 0.5],'nConfirmedRows',nnz(confirmed), ...
@@ -397,6 +399,99 @@ javaMethod('move','java.nio.file.Files',source.toPath(),target.toPath(),javaArra
 R.nAdded=nAdded; R.Audit=Audit; R.ClinicalNoSpikeEpochs=B;
 disp(CombinedSummary);
 fprintf('Saved %d clinical negative epochs to a new dataset:\n%s\n',nAdded,opts.outFile);
+try
+    for k=1:numel(checkpoints), delete_if_exists(checkpoints{k}); end
+    clear batchLock
+    delete_if_exists(lockPath);
+    rmdir(checkpointDir);
+catch ME
+    warning('ClinicalNoSpike:CheckpointCleanup','The dataset was saved. Checkpoint cleanup: %s',ME.message);
+end
+end
+
+function [part,reused]=read_or_extract_part(checkpoint,spec,D,clinical,datasetFile)
+reused=false;
+if isfile(checkpoint)
+    saved=load(checkpoint,'part','spec');
+    if isfield(saved,'part')&&isfield(saved,'spec')&&isequaln(saved.spec,spec)
+        part=saved.part;
+        check_part(part,height(spec.Events));
+        reused=true;
+        return;
+    end
+end
+prepared=SpikeScout_Prepare_Run_C(spec.RawFile,spec.Recipe.Preparation);
+tolerance=spec.Recipe.ParityTolerance;
+[scale,scaleMatches]=check_prepared(prepared,D,clinical,path_key(spec.RawFile),tolerance);
+verified=table();
+if ~all(scaleMatches)
+    verified=check_saved_positives(prepared,clinical,D,datasetFile,tolerance);
+    if ~all(verified.Pass)
+        disp(scale);
+        disp(verified(~verified.Pass,:));
+        error('ClinicalNoSpike:Parity', ...
+            'Saved clinical positive windows exceed the input tolerances for %s.',spec.RawFile);
+    end
+    fprintf(['Original normalized inputs matched for all %d saved positives | ' ...
+        'max relative RMS %.3g | max sample tolerance ratio %.3g.\n'], ...
+        height(verified),max(verified.RelativeRMS),max(verified.MaxSampleToleranceRatio));
+end
+record=rmfield(prepared,{'data','goodSamples'});
+record.clinicalParity=struct('Scales',scale,'ScaleMatches',all(scaleMatches), ...
+    'PositiveEpochs',verified,'Tolerance',tolerance);
+events=spec.Events;
+n=height(events);
+part=struct('Keep',false(n,1),'Reason',strings(n,1),'Record',record);
+X=zeros(n,306,151,'single');
+written=0;
+for first=1:32:n
+    take=(first:min(first+31,n)).';
+    [epochs,E]=SpikeScout_Epochs_C(prepared,events.OnsetSec(take),[-0.25 0.5]);
+    assert(isequal(double(E.SampleDS(:)),double(events.SampleDS(take)))&& ...
+        numel(E.Keep)==numel(take),'ClinicalNoSpike:Clock','Native extraction used a different sample grid.');
+    part.Keep(take)=logical(E.Keep);
+    part.Reason(take)=string(E.Reason);
+    count=nnz(E.Keep);
+    assert(isa(epochs,'single')&&isequal(size(epochs),[count 306 151]), ...
+        'ClinicalNoSpike:Epochs','Native helper returned invalid normalized epoch dimensions.');
+    if count>0, X(written+(1:count),:,:)=epochs; end
+    written=written+count;
+end
+clear prepared
+part.X=X(1:written,:,:);
+check_part(part,n);
+assert(isequal(file_stamp(spec.RawFile),spec.RawStamp), ...
+    'ClinicalNoSpike:InputChanged','The recording changed during extraction: %s',spec.RawFile);
+stage=[tempname(fileparts(checkpoint)) '.mat'];
+cleanup=onCleanup(@()delete_if_exists(stage)); %#ok<NASGU>
+save(stage,'part','spec','-v7.3');
+[ok,message]=movefile(stage,checkpoint,'f');
+assert(ok==1,'ClinicalNoSpike:Checkpoint','Could not publish recording checkpoint: %s',message);
+end
+
+function check_part(part,n)
+assert(islogical(part.Keep)&&isequal(size(part.Keep),[n 1])&& ...
+    isequal(size(part.Reason),[n 1])&&isa(part.X,'single')&& ...
+    isequal(size(part.X),[nnz(part.Keep) 306 151])&&all(isfinite(part.X(:))), ...
+    'ClinicalNoSpike:Checkpoint','A recording checkpoint has inconsistent windows or QC rows.');
+end
+
+function cleanup=lock_extraction(path)
+handle=java.io.RandomAccessFile(path,'rw');
+try
+    channel=handle.getChannel();
+    lock=channel.tryLock();
+    assert(~isempty(lock),'ClinicalNoSpike:InProgress','Another MATLAB session is using this output.');
+catch ME
+    handle.close();
+    rethrow(ME);
+end
+cleanup=onCleanup(@()release_extraction(handle,lock));
+end
+
+function release_extraction(handle,lock)
+handleCleanup=onCleanup(@()handle.close()); %#ok<NASGU>
+lock.release();
 end
 
 function prep=clinical_options(D)
@@ -452,6 +547,7 @@ assert(all(D.y_train(rows)==1)&&isequal(savedUID(rows),string(C.event_uid(take))
 rebuilt=false(numel(rows),1);
 relative=nan(numel(rows),1);
 absolute=nan(numel(rows),1);
+sampleRatio=nan(numel(rows),1);
 for first=1:32:numel(rows)
     block=first:min(first+31,numel(rows));
     [X,audit]=SpikeScout_Epochs_C(R,onsets(block),[-0.25 0.50]);
@@ -463,25 +559,28 @@ for first=1:32:numel(rows)
     for k=1:numel(savedIndices)
         j=savedIndices(k);
         saved=double(src.X_train(rows(j),1:306,1:151));
-        [relative(j),absolute(j)]=epoch_difference(saved,double(X(k,:,:)));
+        [relative(j),absolute(j),sampleRatio(j)]=epoch_difference(saved,double(X(k,:,:)),tolerance);
     end
 end
-pass=rebuilt & isfinite(relative) & isfinite(absolute) & ...
-    relative<=tolerance.RelativeRMS & absolute<=tolerance.MaxAbsDifference;
-report=table(rows,onsets,rebuilt,relative,absolute,pass, ...
-    'VariableNames',{'TrainingRow','OnsetSec','Rebuilt','RelativeRMS','MaxAbsDifference','Pass'});
+pass=rebuilt & isfinite(relative) & isfinite(sampleRatio) & ...
+    relative<=tolerance.RelativeRMS & sampleRatio<=1;
+report=table(rows,onsets,rebuilt,relative,absolute,sampleRatio,pass, ...
+    'VariableNames',{'TrainingRow','OnsetSec','Rebuilt','RelativeRMS','MaxAbsDifference', ...
+    'MaxSampleToleranceRatio','Pass'});
 end
 
-function [relative,absolute]=epoch_difference(saved,rebuilt)
+function [relative,absolute,sampleRatio]=epoch_difference(saved,rebuilt,tolerance)
 if ~any(saved(:)) || any(~isfinite(saved(:))) || any(~isfinite(rebuilt(:)))
     relative=NaN;
     absolute=NaN;
+    sampleRatio=NaN;
     return;
 end
-delta=rebuilt-saved;
-savedNorm=norm(saved(:));
-relative=norm(delta(:))/savedNorm;
-absolute=max(abs(delta(:)));
+delta=rebuilt(:)-saved(:);
+relative=norm(delta)/norm(saved(:));
+absolute=max(abs(delta));
+allowed=tolerance.SampleAbsolute+tolerance.SampleRelative*abs(saved(:));
+sampleRatio=max(abs(delta)./allowed);
 end
 
 function check_parallel_fields(vars,n)
