@@ -67,7 +67,7 @@ extractOpts.parityOnly = false;
 extractOpts.dryRun = false;
 E = Step13q_Add_Reviewed_Clinical_NoSpike_C(extractOpts);
 
-%%
+%% stoped - running this to complete the rest of the analyses
 clear Step13q_Add_Reviewed_Clinical_NoSpike_C
 extractOpts.skipParityFailedRecordings = true;
 E = Step13q_Add_Reviewed_Clinical_NoSpike_C(extractOpts);
@@ -75,6 +75,12 @@ E = Step13q_Add_Reviewed_Clinical_NoSpike_C(extractOpts);
 disp(E.ParityExcludedRecordings)
 
 %%
+expandedFile = '/MEG_data/AHW_SpikeAnalysis/Processed/ClinicalMarkedSpikes/MR3_native_20261125_155819/tp55452bf4_d63e_4d1a_8b8f_6cd9e56206f7/tp9c3e40d8_30e6_455c_b81d_e4c6b806ddc4/ManojPlusClinical_MR3_reference_no_spike.mat';
+S = Step13s_Select_Clinical_NoSpike_Training_C(expandedFile);
+disp(S.Summary)
+disp(S.DatasetFile)
+
+%% or
 S = Step13s_Select_Clinical_NoSpike_Training_C(E.outFile);
 disp(S.Summary)
 disp(S.DatasetFile)

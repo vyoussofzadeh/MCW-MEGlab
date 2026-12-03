@@ -37,7 +37,7 @@ task = input('Eneter the task: ');
 switch task
     case 1
         %- Auditory Definition Naming
-        tag = 'DFN';
+        tag = 'DFNM';
     case 2
         %- Picture Naming
         tag = 'PN';
@@ -54,7 +54,7 @@ cd(indir)
 [subjdir] = uigetdir;
 
 %%
-d = rdir([subjdir,['/**/','sss','/*',tag,'*/*raw_tsss.fif']]);
+d = rdir([subjdir,['/*/','sss','/*',tag,'*/*t_sss*.fif']]);
 
 %%
 clear subj datafolder datafile datafile1
@@ -67,7 +67,13 @@ for i=1:length(d)
 end
 datafile1 = datafile';
 disp(datafile1)
-disp([subj, ' data was selected for the analysis'])
+if length(datafile1) > 1
+    datasel = input('choose which data to analyze, row number:');
+else
+    datasel = 1;
+end
+disp([subj, ' and,'])
+disp([datafile1{datasel}, 'was selected for the analysis ...'])
 disp('============');
 
 %%
@@ -82,7 +88,7 @@ disp('============');
 
 %%
 close all
-datafile = datafile1{1}; % spm_select(inf,'dir','Select MEG folder'); % e.g. H:\VNS\MEG\C-105\CRM\1
+datafile = datafile1{datasel}; % spm_select(inf,'dir','Select MEG folder'); % e.g. H:\VNS\MEG\C-105\CRM\1
 Index = strfind(datafile, '/');
 Date  = datafile(Index(4)+1:Index(5)-1);
 disp('============');
