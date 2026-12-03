@@ -1,15 +1,52 @@
-% Author: Vahab Youssof Zadeh
-% Date (update): 03/30/2026
+% =========================================================================
+% MaxFilter Preprocessing and Quality Control
 %
-% Launcher for the MaxFilter + QC pipeline.
-% Modes:
-%   1) tSSS
-%   2) tSSS + trans
-%   3) tSSS + trans + movecomp
+% Author:  Vahab Youssof Zadeh
+% Updated: 11/23/2026
+%
+% Interactive launcher for MaxFilter processing and quality control (QC).
+%
+% Processing modes:
+%   1) tSSS                    - Temporal signal-space separation
+%   2) tSSS + trans            - tSSS with reference head-position alignment
+%   3) tSSS + trans + movecomp - tSSS with alignment and movement compensation
+%   4) tSSS + movecomp         - tSSS with movement compensation
+%
+% Preparation:
+%   Place the original raw FIF recordings in <sessionDir>/orig/.
+%   Keep empty-room recordings outside orig/.
+%   Enter the parent session folder when prompted.
+%
+% Modes 2 and 3 require a baseline FIF file in orig/.
+% Modes 3 and 4 require usable cHPI data for movement compensation.
+% =========================================================================
 
 clc; clear; close all;
 
-addpath('/MEG_data/MCW_pipeline/Preprocess/maxfilter_for_reseach_data/func/')
+addpath('/MEG_data/MCW_pipeline/Preprocess/maxfilter_for_reseach_data/func/');
+
+fprintf('\n============================================================\n');
+fprintf('       MAXFILTER PREPROCESSING AND QUALITY CONTROL\n');
+fprintf('============================================================\n\n');
+
+fprintf('Before starting\n');
+fprintf('  1. Create an orig folder inside your session folder.\n');
+fprintf('  2. Copy the original raw FIF recordings into orig/.\n');
+fprintf('  3. Keep empty-room recordings outside orig/.\n');
+fprintf('  4. Enter the parent session folder when prompted.\n\n');
+
+fprintf('Example folder structure\n');
+fprintf('  /MEG_data/neuro-data/tacs_stroke/test_test/260202/\n');
+fprintf('      orig/\n');
+fprintf('          recording_run1_cHPI_raw.fif\n');
+fprintf('          recording_run2_cHPI_raw.fif\n\n');
+
+fprintf('For this example, enter\n');
+fprintf('  /MEG_data/neuro-data/tacs_stroke/test_test/260202\n\n');
+
+fprintf('Modes 2 and 3 require a baseline FIF filename from orig/.\n');
+fprintf('Modes 3 and 4 require usable cHPI data.\n');
+fprintf('============================================================\n\n');
 
 % -------------------------------------------------------------------------
 % Enter session folder
