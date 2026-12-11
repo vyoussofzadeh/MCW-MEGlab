@@ -63,16 +63,61 @@ def processing_rank(path):
     return 4
 
 
-def discover_runs(root, start_date, end_date, spontaneous_only=True):
+def read_audit_pairs(audit_file, root):
+    """Read exact annotation/raw pairs exported by Step0i."""
+    fields = {'SubjectId', 'StudyDateToken', 'AnnotationFile', 'RawFile', 'RawFound', 'EligiblePositive'}
+    pairs = defaultdict(dict)
+    missing = total = 0
+    with audit_file.open(newline='', encoding='utf-8-sig') as stream:
+        reader = csv.DictReader(stream)
+        if not fields.issubset(reader.fieldnames or ()):
+            raise ValueError('Audit CSV is missing the Step0 subject, study, or pair fields')
+        for number, row in enumerate(reader, start=2):
+            if any(row[field] is None for field in fields):
+                raise ValueError('Audit row %d has missing fields' % number)
+            subject, token = (row[key].strip() for key in ('SubjectId', 'StudyDateToken'))
+            annot, raw = (Path(row[key].strip()) for key in ('AnnotationFile', 'RawFile'))
+            if (not subject or Path(subject).parts != (subject,) or subject in ('.', '..') or
+                    re.match(r'^(donotuse|testvahab)', subject_key(subject))):
+                raise ValueError('Audit row %d has an invalid or excluded subject' % number)
+            sss = root / subject / token / 'sss'
+            try:
+                parse_study_date(token)
+                annot.relative_to(sss)
+                annot.resolve().relative_to(sss.resolve())
+                raw.resolve().relative_to(sss.resolve())
+                sss.resolve().relative_to(root.resolve())
+            except ValueError:
+                raise ValueError('Audit row %d is outside its stated clinical study' % number)
+            eligible = all(row[field].strip().lower() in ('1', 'true', 'yes')
+                           for field in ('RawFound', 'EligiblePositive'))
+            if (not eligible or not annot.name.lower().endswith('-annot.fif') or
+                    raw != annot.with_name(annot.name[:-len('-annot.fif')] + '.fif')):
+                raise ValueError('Audit row %d is not an eligible exact annotation/raw pair' % number)
+            study = pairs[(subject, token)]
+            if annot not in study:
+                study[annot] = raw
+                total += 1
+                missing += not (annot.is_file() and raw.is_file())
+    if not total:
+        raise ValueError('Audit CSV contains no eligible annotation/raw pairs')
+    return pairs, {'audit_pairs_listed': total, 'audit_pairs_missing_files': missing}
+
+
+def discover_runs(root, start_date, end_date, spontaneous_only=True, audited_pairs=None):
     """Filter study folders BEFORE recursing into sss; no whole-archive walk."""
     candidates = []
     study_count = 0
     fit_count = 0
+    no_bdip = run_filtered = 0
+    selected_subjects = {subject for subject, _ in (audited_pairs or ())}
     patient_entries = sorted(os.scandir(root), key=lambda entry: entry.name)
     for patient_index, patient_entry in enumerate(patient_entries):
         if not patient_entry.is_dir() or patient_entry.name.lower().startswith(('test_', 'test ')):
             continue
         patient = Path(patient_entry.path)
+        if audited_pairs is not None and patient.name not in selected_subjects:
+            continue
         if patient_index and patient_index % 100 == 0:
             print('Discovery: checked %d patient folders; %d recent sss studies.' %
                   (patient_index, study_count), flush=True)
@@ -81,7 +126,12 @@ def discover_runs(root, start_date, end_date, spontaneous_only=True):
                 study_date = parse_study_date(study_entry.name)
             except ValueError:
                 continue
-            if not start_date <= study_date <= end_date or not study_entry.is_dir():
+            study_key = (patient.name, study_entry.name)
+            if not study_entry.is_dir():
+                continue
+            if audited_pairs is None and not start_date <= study_date <= end_date:
+                continue
+            if audited_pairs is not None and study_key not in audited_pairs:
                 continue
             study = Path(study_entry.path)
             sss = study / 'sss'
@@ -89,23 +139,26 @@ def discover_runs(root, start_date, end_date, spontaneous_only=True):
                 continue
             study_count += 1
             fits, annotations = [], []
+            exact = None if audited_pairs is None else audited_pairs[study_key]
+            if exact is not None:
+                annotations = [annot for annot, raw in exact.items() if annot.is_file() and raw.is_file()]
             for folder, _, names in os.walk(sss):
                 for name in names:
                     path = Path(folder) / name
                     if path.suffix.lower() in ('.bdip', '.bpid') and path.stat().st_size > 0:
                         fits.append(path)
-                    elif name.lower().endswith('-annot.fif'):
+                    elif exact is None and name.lower().endswith('-annot.fif'):
                         annotations.append(path)
             fit_count += len(fits)
             if not fits:
+                no_bdip += len(annotations)
                 continue
             for annot in annotations:
                 relative = annot.relative_to(sss)
                 run_folder = next((part for part in relative.parts[:-1]
                                    if re.match(r'^Run\d+(?:_|$)', part, re.I)), None)
-                if run_folder is None:
-                    continue
-                if spontaneous_only and 'spont' not in run_folder.lower():
+                if run_folder is None or (spontaneous_only and 'spont' not in run_folder.lower()):
+                    run_filtered += 1
                     continue
                 run_id = next(iter(run_numbers(run_folder)))
                 run_dir = sss / run_folder
@@ -119,8 +172,10 @@ def discover_runs(root, start_date, end_date, spontaneous_only=True):
                     if run_id in filename_runs or (not filename_runs and under_this_run):
                         relevant_fits.append(fit)
                 if not relevant_fits:
+                    no_bdip += 1
                     continue
-                raw = annot.with_name(annot.name[:-len('-annot.fif')] + '.fif')
+                raw = (annot.with_name(annot.name[:-len('-annot.fif')] + '.fif')
+                       if exact is None else exact[annot])
                 fit_codes = sorted({int(code) for fit in relevant_fits
                                     for code in FIT_EVENT_RE.findall(fit.name)})
                 row = {
@@ -146,8 +201,12 @@ def discover_runs(root, start_date, end_date, spontaneous_only=True):
             row['processing_variants_found'] = len(rows)
             row['pair_status'] = ('selected' if row is selected else
                                   'alternate_processing_variant' if row['raw_found'] else 'missing_exact_raw_pair')
-    return candidates, {'recent_sss_studies_scanned': study_count,
-                        'nonempty_bdip_or_bpid_files': fit_count}
+    summary = {'recent_sss_studies_scanned': study_count, 'nonempty_bdip_or_bpid_files': fit_count}
+    if audited_pairs is not None:
+        summary.update(audit_pairs_without_relevant_bdip=no_bdip,
+                       audit_pairs_excluded_by_run_filter=run_filtered,
+                       audit_pairs_eligible_for_variant_selection=len(candidates))
+    return candidates, summary
 
 
 def utc_seconds(value):
@@ -466,6 +525,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--audit-file', type=Path, help='Pool exact pairs from a Step0i CSV')
     parser.add_argument('--start-date', type=date.fromisoformat)
     parser.add_argument('--end-date', type=date.fromisoformat, default=date.today())
     parser.add_argument('--months', type=int, default=3)
@@ -478,15 +538,26 @@ def main():
     parser.add_argument('--qa-per-run', type=int, default=2)
     args = parser.parse_args()
     start = args.start_date or months_before(args.end_date, args.months)
-    if start > args.end_date or not args.root.is_dir():
+    if not args.root.is_dir() or (args.audit_file is None and start > args.end_date):
         parser.error('Invalid date window or clinical root')
     if args.out.exists():
         parser.error('Output folder already exists; choose a fresh output folder')
+    audited_pairs, audit_summary = None, {}
+    if args.audit_file is None:
+        print('Clinical BDIP-backed marked-event pool: %s through %s' % (start, args.end_date), flush=True)
+    else:
+        args.root = args.root.absolute()
+        try:
+            audited_pairs, audit_summary = read_audit_pairs(args.audit_file, args.root)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print('Clinical BDIP-backed marked-event pool from %d exact audit pairs.'
+              % audit_summary['audit_pairs_listed'], flush=True)
     args.out.mkdir(parents=True)
     mne.set_log_level('ERROR')
-    print('Clinical BDIP-backed marked-event pool: %s through %s' % (start, args.end_date), flush=True)
     pairs, discovery_summary = discover_runs(args.root, start, args.end_date,
-                                            spontaneous_only=not args.include_nonspontaneous)
+                                            spontaneous_only=not args.include_nonspontaneous,
+                                            audited_pairs=audited_pairs)
     print('Found %d candidate annotation/raw pairs; %d selected runs.' %
           (len(pairs), sum(row['selected_pair'] for row in pairs)), flush=True)
     roles, roles_known = cohort_roles(args.manoj_dataset)
@@ -510,8 +581,10 @@ def main():
     qc_dir.mkdir()
     qc_rows = make_qc_examples(marks, qc_dir, args.qa_subject, args.qa_runs, args.qa_per_run)
     write_csv(args.out / 'onset_QA_review_queue.csv', qc_rows, ['event_uid', 'plot_file', 'timing_alignment_reviewed'])
-    summary = dict(discovery_summary)
-    summary.update({'start_date_inclusive': start.isoformat(), 'end_date_inclusive': args.end_date.isoformat(),
+    summary = dict(discovery_summary, **audit_summary)
+    summary.update({'audit_file': str(args.audit_file) if args.audit_file is not None else None,
+                    'start_date_inclusive': start.isoformat() if audited_pairs is None else None,
+                    'end_date_inclusive': args.end_date.isoformat() if audited_pairs is None else None,
                     'clinical_root': str(args.root), 'output_folder': str(args.out),
                     'selected_runs': sum(row['selected_pair'] for row in pairs),
                     'successfully_read_runs': sum(row.get('read_status') == 'ok' for row in pairs),
