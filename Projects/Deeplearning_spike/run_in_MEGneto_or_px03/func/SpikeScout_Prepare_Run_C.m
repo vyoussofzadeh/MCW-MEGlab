@@ -23,7 +23,11 @@ end
 d = ft_preprocessing(cfg);
 if abs(d.fsample-o.Fs)>1e-8
     cfg = []; cfg.resamplefs = o.Fs; cfg.detrend = 'no'; cfg.demean = 'no';
-    d = ft_resampledata(cfg,d);
+    [resampled, time] = resample_channels(cfg,d);
+    d.trial{1} = resampled;
+    d.time{1} = time;
+    d.fsample = o.Fs;
+    clear resampled time
 end
 labels = string(d.label(:)); keys = channel_keys(labels);
 assert(numel(labels)==306 && numel(unique(keys))==306, ...
@@ -67,6 +71,40 @@ R = struct('data',X,'Fs',o.Fs,'channelLabels',labels,'channelTypes',types, ...
     'goodSamples',good,'normalization',stats,'rawFile',char(rawFile), ...
     'options',o,'lineNoiseSpec',lineNoiseSpec, ...
     'nativeFs',double(h.Fs),'nativeHeaderHighpass',hi,'nativeHeaderLowpass',lo);
+end
+
+function [data,time] = resample_channels(cfg,d)
+% Preserve the full time axis and FieldTrip settings for every channel.
+assert(numel(d.trial)==1 && numel(d.time)==1, ...
+    'NormalizationC:Trials','Expected one full continuous recording.');
+nChan = numel(d.label);
+batchSize = 16;
+data = [];
+time = [];
+for first = 1:batchSize:nChan
+    rows = first:min(first+batchSize-1,nChan);
+    fprintf('Resampling channels %d-%d of %d\n',rows(1),rows(end),nChan);
+    batch = [];
+    batch.label = d.label(rows);
+    batch.fsample = d.fsample;
+    batch.time = d.time;
+    batch.trial = {d.trial{1}(rows,:)};
+    if isfield(d,'sampleinfo')
+        batch.sampleinfo = d.sampleinfo;
+    end
+    result = ft_resampledata(cfg,batch);
+    assert(isequal(string(result.label(:)),reshape(string(d.label(rows)),[],1)) && ...
+        abs(result.fsample-cfg.resamplefs)<1e-8, ...
+        'NormalizationC:Batch','Resampled channel labels or sampling rate changed.');
+    if isempty(data)
+        time = result.time{1};
+        data = zeros(nChan,numel(time),'like',result.trial{1});
+    end
+    assert(isequal(size(result.trial{1}),[numel(rows) numel(time)]) && ...
+        isequal(result.time{1},time), ...
+        'NormalizationC:Batch','Resampled channel time grids differ.');
+    data(rows,:) = result.trial{1};
+end
 end
 
 function o = defaults(in)

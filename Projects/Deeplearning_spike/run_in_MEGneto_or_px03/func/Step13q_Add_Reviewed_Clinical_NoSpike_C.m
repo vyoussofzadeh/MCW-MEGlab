@@ -11,6 +11,8 @@ function R = Step13q_Add_Reviewed_Clinical_NoSpike_C(opts)
 % when rebuilt positive inputs exceed only the numerical parity limits.
 % reviewFile CSV: ReviewID,PatientID,RawFile,CenterSec,ReviewFromSec,
 % ReviewToSec,Source,ReviewLabel,Reviewer. Labels: no_spike/spike/unsure/blank.
+% Set appendReviewedBackground=true to add reviewed ordinary background to
+% a completed full or capped MR3 dataset while preserving its MR3 provenance.
 % Human no_spike labels require a named reviewer. Reference-negative labels
 % carry their own source and come from the saved subtraction.
 % Known marks block candidate-window-plus-guard bounds. A reviewed spike
@@ -27,12 +29,17 @@ if ~isfield(opts,'parityOnly'), opts.parityOnly=false; end
 if ~isfield(opts,'skipParityFailedRecordings'), opts.skipParityFailedRecordings=false; end
 if ~isfield(opts,'reviewFile'), opts.reviewFile=''; end
 if ~isfield(opts,'referenceNegativeFile'), opts.referenceNegativeFile=''; end
+if ~isfield(opts,'appendReviewedBackground'), opts.appendReviewedBackground=false; end
 assert(all(ismember(fieldnames(opts),[required {'dryRun','guardSec','reviewFile', ...
-    'referenceNegativeFile','parityOnly','skipParityFailedRecordings'}])), ...
+    'referenceNegativeFile','parityOnly','skipParityFailedRecordings','appendReviewedBackground'}])), ...
     'ClinicalNoSpike:Options','Unexpected option.');
 referenceMode=strlength(string(opts.referenceNegativeFile))>0;
 assert(xor(referenceMode,strlength(string(opts.reviewFile))>0), ...
     'ClinicalNoSpike:Options','Supply one reviewFile or referenceNegativeFile.');
+appendBackground=opts.appendReviewedBackground;
+validateattributes(appendBackground,{'logical','numeric'},{'scalar','binary'});
+assert(~appendBackground||~referenceMode, 'ClinicalNoSpike:Options', ...
+    'Appending background requires an approved reviewFile.');
 inputFileField='reviewFile';
 if referenceMode, inputFileField='referenceNegativeFile'; end
 inputFields={'datasetFile',inputFileField,'allClinicalMarksFile'};
@@ -61,15 +68,24 @@ assert(all(ismember(fields,names)),'ClinicalNoSpike:Dataset','Missing combined-d
 fields=[fields intersect({'negative_source_train'},names,'stable')];
 D=load(opts.datasetFile,fields{:});
 assert(D.buildInfo.complete&&isfield(D.buildInfo,'clinicalAddition')&& ...
-    ~isfield(D.buildInfo,'backgroundAddition')&&~isfield(D.buildInfo,'clinicalNoSpikeAddition')&& ...
-    ~ismember('ClinicalNoSpikeEpochs',names)&& ...
+    ~isfield(D.buildInfo,'backgroundAddition')&&~isfield(D.buildInfo,'clinicalBackgroundAddition')&& ...
+    ~ismember('ClinicalBackgroundEpochs',names)&& ...
     strcmp(D.normalizationC.version,'run_type_robust_v1')&& ...
     isequal([D.FsModel D.Cmodel D.Tmodel],[200 306 151])&& ...
     isequal(D.buildInfo.windowSec,[-0.25 0.5])&& ...
     isequal(D.preprocessSpec.bpFreq,[1 70])&& ...
     strcmp(D.preprocessSpec.lineNoiseMethod,'notch')&& ...
     isequal(D.preprocessSpec.notchBandHz,[59 61]), ...
-    'ClinicalNoSpike:Dataset','Use the original completed combined 1-70 Hz notch MAT, without background/no-spike additions.');
+    'ClinicalNoSpike:Dataset','Use a completed combined 1-70 Hz notch MAT without background additions.');
+if appendBackground
+    assert(isfield(D.buildInfo,'clinicalNoSpikeAddition')&&ismember('ClinicalNoSpikeEpochs',names), ...
+        'ClinicalNoSpike:Dataset','Appending background requires the completed full or capped MR3 dataset.');
+    priorMR3=kept_mr3_windows(opts.datasetFile,D);
+    priorKeys=path_key(priorMR3.RawFile);
+else
+    assert(~isfield(D.buildInfo,'clinicalNoSpikeAddition')&&~ismember('ClinicalNoSpikeEpochs',names), ...
+        'ClinicalNoSpike:Dataset','Use the original combined dataset or enable appendReviewedBackground.');
+end
 C=D.ClinicalEpochs;
 clinicalFields={'raw_file','onset_local_seconds','subject','subject_key','run','Keep','ScaleMag','ScaleGrad'};
 assert(istable(C)&&all(ismember(clinicalFields,C.Properties.VariableNames)), ...
@@ -107,9 +123,11 @@ assert(numel(unique(string(D.event_uid_train)))==nOriginal, ...
 check_parallel_fields(vars,nOriginal);
 clear src
 
-A=readtable(opts.allClinicalMarksFile,'TextType','string');
+A=readtable(opts.allClinicalMarksFile,'Delimiter',',','ReadVariableNames',true,'TextType','string');
 assert(all(ismember({'raw_file','onset_local_seconds'},A.Properties.VariableNames)), ...
-    'ClinicalNoSpike:Marks','Use all_clinical_marks.csv with raw_file and onset_local_seconds.');
+    'ClinicalNoSpike:Marks', ...
+    'Expected raw_file and onset_local_seconds in %s. Read these columns: %s.', ...
+    char(opts.allClinicalMarksFile),strjoin(A.Properties.VariableNames,', '));
 markKeys=path_key(A.raw_file); markOnsets=number_column(A.onset_local_seconds);
 assert(all(ismember(unique(keptKeys),markKeys)), ...
     'ClinicalNoSpike:Marks','The mark inventory does not cover every kept clinical training recording.');
@@ -161,6 +179,10 @@ if referenceMode
 end
 assert(all(valid_text(Q.Reviewer(confirmed)))&&all(valid_text(Q.Source(confirmed))), ...
     'ClinicalNoSpike:Reviewer','Every no_spike row requires a named Reviewer and Source.');
+if appendBackground
+    assert(all(Q.Source(confirmed)=="ordinary_background"),'ClinicalNoSpike:Review', ...
+        'Use the approved ordinary-background windows from Step0g.');
+end
 noSpike=confirmed|reference;
 Fs=200; rawKeys=path_key(Q.RawFile);
 for raw=unique(rawKeys(noSpike|reviewedSpike)).'
@@ -225,6 +247,12 @@ for row=reshape(uniqueRows,1,[])
     slack=8*eps(max([1;abs(lo);abs(hi);abs(known)]));
     if any(known>=lo-opts.guardSec-slack & known<=hi+opts.guardSec+slack)
         Audit.Reason(row)="known_mark_in_window_plus_guard"; continue;
+    end
+    if appendBackground
+        priorOnsets=priorMR3.OnsetSec(priorKeys==rawKeys(row));
+        if any(lo<=priorOnsets+0.50+slack & hi>=priorOnsets-0.25-slack)
+            Audit.Reason(row)="overlap_saved_mr3_epoch"; continue;
+        end
     end
     spikes=find(reviewedSpike & rawKeys==rawKeys(row));
     if any(lo<=Q.ReviewToSec(spikes)+opts.guardSec+slack & ...
@@ -362,11 +390,9 @@ omitted=omittedWindows>0;
 ClinicalNoSpikeParityExclusions=table(rawFiles(omitted),patientIDs(omitted), ...
     omittedWindows(omitted),failedPositives(omitted), ...
     'VariableNames',{'RawFile','PatientID','ExcludedWindows','FailedPositiveWindows'});
-ClinicalNoSpikeEpochs=B;
 [found,index]=ismember(Audit.ReviewID,B.ReviewID);
 Audit.Keep(found)=B.Keep(index(found)); Audit.Reason(found)=B.Reason(index(found));
 Audit.output_array_row(found)=B.output_array_row(index(found));
-ClinicalNoSpikeReviewAudit=Audit;
 added=sortrows(B(B.Keep,:),'output_array_row');
 y_train=[double(D.y_train(:));zeros(nAdded,1)];
 subject_id_train=[cellstr(string(D.subject_id_train(:)));cellstr(added.Subject)];
@@ -394,7 +420,7 @@ CombinedSummary.NTrainNoSpike=nnz(y_train==0);
 buildInfo.complete=true;
 buildVersion='reviewed_clinical_nospike_C_v1';
 if referenceMode, buildVersion='mr3_reference_clinical_nospike_C_v1'; end
-buildInfo.clinicalNoSpikeAddition=struct('Version',buildVersion, ...
+addition=struct('Version',buildVersion, ...
     'sourceDataset',opts.datasetFile,'reviewFile',opts.reviewFile, ...
     'allClinicalMarksFile',opts.allClinicalMarksFile,'inputStamps',{inputStamps}, ...
     'guardSec',opts.guardSec,'windowSec',[-0.25 0.5],'nConfirmedRows',nnz(confirmed), ...
@@ -408,9 +434,20 @@ buildInfo.clinicalNoSpikeAddition=struct('Version',buildVersion, ...
     'reviewedSpikeRule','Candidate window cannot overlap a reviewed spike span plus guard', ...
     'helperPaths',{{which('SpikeScout_Prepare_Run_C'),which('SpikeScout_Epochs_C')}}, ...
     'originalProvenance','Original ClinicalEpochs, EventPlan, RunRecords and Tsummary remain unchanged');
-save(working,'ClinicalNoSpikeEpochs','ClinicalNoSpikeReviewAudit','ClinicalNoSpikeRunRecords', ...
-    'ClinicalNoSpikeParityExclusions', ...
-    'y_train','subject_id_train','base_train','event_uid_train','training_source', ...
+if appendBackground
+    addition.Version='reviewed_clinical_background_C_v1';
+    buildInfo.clinicalBackgroundAddition=addition;
+    provenance=struct('ClinicalBackgroundEpochs',B,'ClinicalBackgroundReviewAudit',Audit, ...
+        'ClinicalBackgroundRunRecords',{ClinicalNoSpikeRunRecords}, ...
+        'ClinicalBackgroundParityExclusions',ClinicalNoSpikeParityExclusions);
+else
+    buildInfo.clinicalNoSpikeAddition=addition;
+    provenance=struct('ClinicalNoSpikeEpochs',B,'ClinicalNoSpikeReviewAudit',Audit, ...
+        'ClinicalNoSpikeRunRecords',{ClinicalNoSpikeRunRecords}, ...
+        'ClinicalNoSpikeParityExclusions',ClinicalNoSpikeParityExclusions);
+end
+save(working,'-struct','provenance','-append');
+save(working,'y_train','subject_id_train','base_train','event_uid_train','training_source', ...
     'negative_source_train','trainSubj','CombinedSummary','buildInfo','-append');
 for k=1:3
     assert(isequal(file_stamp(opts.(inputFields{k})),inputStamps{k}), ...
@@ -419,8 +456,7 @@ end
 assert(~isfile(opts.outFile)&&~isfolder(opts.outFile),'ClinicalNoSpike:Exists','Output appeared during extraction.');
 source=java.io.File(working); target=java.io.File(opts.outFile);
 javaMethod('move','java.nio.file.Files',source.toPath(),target.toPath(),javaArray('java.nio.file.CopyOption',0));
-R.nAdded=nAdded; R.Audit=Audit; R.ClinicalNoSpikeEpochs=B;
-R.ParityExcludedRecordings=ClinicalNoSpikeParityExclusions;
+R.nAdded=nAdded; R.Audit=Audit; R.R.ParityExcludedRecordings=ClinicalNoSpikeParityExclusions;
 if any(omitted), disp(R.ParityExcludedRecordings); end
 disp(CombinedSummary);
 fprintf('Saved %d clinical negative epochs to a new dataset:\n%s\n',nAdded,opts.outFile);
@@ -432,6 +468,23 @@ try
 catch ME
     warning('ClinicalNoSpike:CheckpointCleanup','The dataset was saved. Checkpoint cleanup: %s',ME.message);
 end
+end
+
+function E=kept_mr3_windows(datasetFile,D)
+S=load(datasetFile,'ClinicalNoSpikeEpochs');
+E=S.ClinicalNoSpikeEpochs;
+fields={'Keep','RawFile','OnsetSec','EventUID','output_array_row'};
+assert(istable(E)&&all(ismember(fields,E.Properties.VariableNames))&&all(ismember(E.Keep,[0 1])), ...
+    'ClinicalNoSpike:MR3','The existing MR3 table is missing required provenance.');
+E=sortrows(E(logical(E.Keep),:),'output_array_row');
+source=string(D.training_source(:));
+rows=find(source=="clinical_mr3_reference_unmatched");
+uid=string(D.event_uid_train(:));
+assert(~isempty(rows)&&isequal(double(E.output_array_row),rows)&& ...
+    isequal(string(E.EventUID),uid(rows))&& ...
+    all(D.y_train(rows)==0)&&all(valid_text(path_key(E.RawFile)))&& ...
+    all(isfinite(E.OnsetSec)&E.OnsetSec>=0), 'ClinicalNoSpike:MR3', ...
+    'The existing MR3 provenance does not align with the saved training rows.');
 end
 
 function [part,reused]=read_or_extract_part(checkpoint,spec,D,clinical,datasetFile,skipParityFailed)

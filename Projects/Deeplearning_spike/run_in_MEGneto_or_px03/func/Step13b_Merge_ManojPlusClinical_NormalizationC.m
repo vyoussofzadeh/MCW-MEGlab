@@ -5,6 +5,8 @@ function results = Step13b_Merge_ManojPlusClinical_NormalizationC(opts)
 % for extraction. dryRun defaults true. This pilot takes new patients only.
 % Set appendToCombined=true to use an existing Step13b output as the input
 % manojDatasetFile, before clinical background or MR3 negatives are added.
+% Completed runs are saved in <outFile>.parts. Retry with the same options
+% and outFile to reuse them. The final dataset is assembled after extraction.
 
 required = {'manojDatasetFile','poolFile','outFile'};
 assert(all(isfield(opts,required)), 'Supply Manoj, pool, and output paths.');
@@ -22,6 +24,10 @@ else
 end
 assert(isfile(opts.manojDatasetFile) && isfile(opts.poolFile) && ...
     isfile(selectionFile), 'One or more input files could not be found.');
+inputPaths = {char(opts.manojDatasetFile),char(opts.poolFile),char(selectionFile)};
+if ~opts.dryRun
+    inputStamps = stamp_files(inputPaths);
+end
 
 D = load(opts.manojDatasetFile, 'normalizationC','preprocessSpec','buildInfo', ...
     'chanLabels','y_train','y_val','y_test','subject_id_train','subject_id_val', ...
@@ -126,9 +132,10 @@ assert(height(C)>0,'No eligible clinical marks in the selected plan or review qu
 assert(all(isfile(C.raw_file)),'A selected clinical recording is unavailable on this host.');
 assert(~isfile(opts.outFile) && ~isfolder(opts.outFile), ...
     'Output already exists. Choose a fresh path.');
-working = [char(opts.outFile) '.building.mat'];
-assert(~isfile(working) && ~isfolder(working), ...
-    'A staging file already exists. Choose a fresh output path.');
+legacyStage = [char(opts.outFile) '.building.mat'];
+assert(~isfile(legacyStage) && ~isfolder(legacyStage), 'ClinicalPositive:LegacyStage', ...
+    ['This output has a legacy staging artifact without recording checkpoints: %s. ' ...
+     'Choose a fresh outFile to start a restartable build.'],legacyStage);
 
 if exist('ft_preprocessing','file')~=2
     addpath('/MEG_data/MEG_Tools/fieldtrip/fieldtrip_2022');
@@ -144,38 +151,96 @@ assert(isequal(size(src,'X_train'),[nOriginal 306 151]) && ...
 valSize = size(src,'X_val');
 testSize = size(src,'X_test');
 clear src
-[ok,msg] = copyfile(opts.manojDatasetFile,working);
-assert(ok,'Could not stage a dataset copy: %s',msg);
+assert(usejava('jvm'),'ClinicalPositive:Java','Java is required for extraction locking.');
+checkpointDir = [char(opts.outFile) '.parts'];
+if ~isfolder(checkpointDir)
+    [ok,msg] = mkdir(checkpointDir);
+    assert(ok,'ClinicalPositive:Checkpoint','Could not create checkpoint folder: %s',msg);
+end
+batchLock = lock_extraction(fullfile(checkpointDir,'.extraction.lock')); %#ok<NASGU>
+assert(~isfile(opts.outFile) && ~isfolder(opts.outFile), ...
+    'Output already exists. Choose a fresh path.');
+assert(~isfile(legacyStage) && ~isfolder(legacyStage), ...
+    'A legacy staging artifact appeared. Choose a fresh outFile.');
 
-buildInfo = D.buildInfo;
-buildInfo.complete = false;
-save(working,'buildInfo','-append');
-M = matfile(working,'Writable',true);
 prep = D.preprocessSpec;
 prep.channelLabels = D.chanLabels;
 prep.badChannels = strings(0,1);
 prep.excludedIntervalsSec = zeros(0,2);
-rawFiles = unique(string(C.raw_file),'stable');
+[rawFiles,~,runIndex] = unique(string(C.raw_file),'stable');
+rawPaths = cellstr(rawFiles);
+rawStamps = stamp_files(rawPaths);
+helperNames = {'SpikeScout_Prepare_Run_C','SpikeScout_Epochs_C','SpikeScout_NormalizationC', ...
+    'SpikeScout_Notch60_C','ft_read_header','ft_preprocessing','ft_resampledata','ft_selectdata'};
+helperPaths = [cellfun(@which,helperNames,'UniformOutput',false), {[mfilename('fullpath') '.m']}];
+helperStamps = stamp_files(helperPaths);
+recipe = struct('Version','clinical_positive_part_v1','Inputs',{inputPaths}, ...
+    'InputStamps',{inputStamps},'Helpers',{helperPaths},'HelperStamps',{helperStamps}, ...
+    'MATLAB',version,'Preparation',prep,'WindowSec',D.buildInfo.windowSec, ...
+    'AppendToCombined',opts.appendToCombined,'ApprovalMode',approvalMode);
+plan = struct('Recipe',recipe,'RawPaths',{rawPaths},'RawStamps',{rawStamps}, ...
+    'RunIndex',runIndex,'EventUID',string(C.event_uid),'OnsetSec',C.onset_local_seconds);
+assert(isequal(stamp_files(inputPaths),inputStamps),'ClinicalPositive:InputChanged', ...
+    'A source dataset, pool or selection file changed while it was read.');
+validate_checkpoint_plan(checkpointDir,plan);
+fprintf('Recording checkpoints: %s\n',checkpointDir);
+
+nReused = 0;
+nKept = 0;
+for k = 1:numel(rawPaths)
+    rows = find(runIndex == k);
+    partSpec = recording_spec(plan,k,rows);
+    partFile = recording_part_path(checkpointDir,k);
+    if isfile(partFile)
+        part = read_recording_part(partFile,partSpec);
+        nReused = nReused+1;
+        fprintf('Reused clinical run %d/%d (%d kept of %d marks).\n', ...
+            k,numel(rawPaths),nnz(part.Keep),numel(rows));
+    else
+        fprintf('Extracting clinical run %d/%d (%d marks).\n',k,numel(rawPaths),numel(rows));
+        part = extract_recording_part(partSpec);
+        save_checkpoint(partFile,struct('Spec',partSpec,'Part',part));
+        fprintf('Checkpointed clinical run %d/%d (%d kept).\n', ...
+            k,numel(rawPaths),nnz(part.Keep));
+    end
+    nKept = nKept+nnz(part.Keep);
+    clear part
+end
+assert(nKept > 0,'No clinical epoch survived Experiment C extraction.');
+assert(isequal(stamp_files(inputPaths),inputStamps) && ...
+    isequal(stamp_files(rawPaths),rawStamps) && ...
+    isequal(stamp_files(helperPaths),helperStamps) && ...
+    isequal(cellfun(@which,helperNames,'UniformOutput',false),helperPaths(1:end-1)), ...
+    'ClinicalPositive:InputChanged','An input or preprocessing helper changed during extraction.');
+
+working = [tempname(checkpointDir) '.assembling.mat'];
+assemblyCleanup = onCleanup(@()delete_if_exists(working)); %#ok<NASGU>
+fprintf('Assembling %d kept clinical windows from %d recording checkpoints.\n', ...
+    nKept,numel(rawPaths));
+[ok,msg] = copyfile(opts.manojDatasetFile,working);
+assert(ok,'Could not stage a dataset copy: %s',msg);
+buildInfo = D.buildInfo;
+buildInfo.complete = false;
+save(working,'buildInfo','-append');
+M = matfile(working,'Writable',true);
 nAdded = 0;
-for k = 1:numel(rawFiles)
-    rows = find(string(C.raw_file)==rawFiles(k));
-    fprintf('Extracting clinical run %d/%d (%d marks)\n', k,numel(rawFiles),numel(rows));
-    R = SpikeScout_Prepare_Run_C(char(rawFiles(k)),prep);
-    [X,A] = SpikeScout_Epochs_C(R,C.onset_local_seconds(rows),D.buildInfo.windowSec);
-    C.Keep(rows) = A.Keep;
-    C.Reason(rows) = string(A.Reason);
-    C.ScaleMag(rows) = R.normalization.scaleMag;
-    C.ScaleGrad(rows) = R.normalization.scaleGrad;
-    kept = rows(A.Keep);
+for k = 1:numel(rawPaths)
+    rows = find(runIndex == k);
+    part = read_recording_part(recording_part_path(checkpointDir,k),recording_spec(plan,k,rows));
+    C.Keep(rows) = part.Keep;
+    C.Reason(rows) = part.Reason;
+    C.ScaleMag(rows) = part.ScaleMag;
+    C.ScaleGrad(rows) = part.ScaleGrad;
+    kept = rows(part.Keep);
     if ~isempty(kept)
         dest = nOriginal+nAdded+(1:numel(kept));
-        M.X_train(dest,1:306,1:151) = X;
+        M.X_train(dest,1:306,1:151) = part.X;
         C.output_array_row(kept) = dest(:);
-        nAdded = nAdded + numel(kept);
+        nAdded = nAdded+numel(kept);
     end
-    clear R X
+    clear part
 end
-assert(nAdded>0,'No clinical epoch survived Experiment C extraction.');
+assert(nAdded == nKept,'ClinicalPositive:Checkpoint','Kept window count changed during assembly.');
 assert(isequal(size(M,'X_train'),[nOriginal+nAdded 306 151]) && ...
     isequal(size(M,'X_val'),valSize) && isequal(size(M,'X_test'),testSize), ...
     'Unexpected output array dimensions.');
@@ -218,11 +283,119 @@ save(working,'y_train','subject_id_train','base_train','event_uid_train', ...
     'training_source','trainSubj','buildInfo','ClinicalEpochs','CombinedSummary','-append');
 assert(~isfile(opts.outFile) && ~isfolder(opts.outFile), ...
     'The final destination appeared during extraction.');
-[ok,msg] = movefile(working,opts.outFile);
-assert(ok,'Could not finalize the dataset: %s',msg);
+assert(isequal(stamp_files(inputPaths),inputStamps),'ClinicalPositive:InputChanged', ...
+    'A source dataset, pool or selection file changed during assembly.');
+publish_file(working,char(opts.outFile));
 results.nAdded = nAdded;
+results.checkpointDir = checkpointDir;
+results.nReusedRuns = nReused;
+results.nExtractedRuns = numel(rawPaths)-nReused;
 disp(CombinedSummary)
 fprintf('Saved combined dataset: %s\n',opts.outFile);
+end
+
+function validate_checkpoint_plan(folder,plan)
+path = fullfile(folder,'plan.mat');
+if isfile(path)
+    saved = load(path,'plan');
+    assert(isfield(saved,'plan') && isequaln(saved.plan,plan), ...
+        'ClinicalPositive:Recipe', ...
+        ['Recording checkpoints belong to a different extraction recipe: %s. ' ...
+         'Use the original inputs and helpers or choose a fresh outFile.'],folder);
+else
+    assert(isempty(dir(fullfile(folder,'run_*.mat'))), ...
+        'ClinicalPositive:Recipe','Recording parts exist without a checkpoint plan: %s',folder);
+    save_checkpoint(path,struct('plan',plan));
+end
+end
+
+function path = recording_part_path(folder,k)
+path = fullfile(folder,sprintf('run_%05d.mat',k));
+end
+
+function spec = recording_spec(plan,k,rows)
+fields = plan.Recipe;
+spec = struct('Recipe',fields,'RawFile',plan.RawPaths{k},'RawStamp',plan.RawStamps{k}, ...
+    'EventUID',plan.EventUID(rows),'OnsetSec',plan.OnsetSec(rows));
+end
+
+function part = extract_recording_part(spec)
+R = SpikeScout_Prepare_Run_C(spec.RawFile,spec.Recipe.Preparation);
+[X,A] = SpikeScout_Epochs_C(R,spec.OnsetSec,spec.Recipe.WindowSec);
+if ~any(A.Keep), X = zeros(0,306,151,'single'); end
+part = struct('Keep',A.Keep(:),'Reason',string(A.Reason(:)), ...
+    'ScaleMag',R.normalization.scaleMag,'ScaleGrad',R.normalization.scaleGrad,'X',X);
+check_recording_part(part,numel(spec.EventUID));
+assert(isequal(file_stamp(spec.RawFile),spec.RawStamp),'ClinicalPositive:InputChanged', ...
+    'A recording changed during extraction: %s',spec.RawFile);
+end
+
+function part = read_recording_part(path,spec)
+saved = load(path,'Spec','Part');
+assert(all(isfield(saved,{'Spec','Part'})) && isequaln(saved.Spec,spec), ...
+    'ClinicalPositive:Checkpoint','Recording checkpoint does not match its planned inputs: %s',path);
+part = saved.Part;
+check_recording_part(part,numel(spec.EventUID));
+end
+
+function check_recording_part(part,n)
+assert(isstruct(part) && isscalar(part) && ...
+    all(isfield(part,{'Keep','Reason','ScaleMag','ScaleGrad','X'})) && ...
+    islogical(part.Keep) && isequal(size(part.Keep),[n 1]) && ...
+    isstring(part.Reason) && isequal(size(part.Reason),[n 1]) && ...
+    isscalar(part.ScaleMag) && isscalar(part.ScaleGrad) && ...
+    all(isfinite([part.ScaleMag part.ScaleGrad])) && ...
+    isfloat(part.X) && isreal(part.X) && ...
+    isequal(size(part.X),[nnz(part.Keep) 306 151]) && all(isfinite(part.X(:))), ...
+    'ClinicalPositive:Checkpoint','Recording checkpoint has inconsistent windows or QC rows.');
+end
+
+function save_checkpoint(path,data)
+stage = [tempname(fileparts(path)) '.tmp.mat'];
+cleanup = onCleanup(@()delete_if_exists(stage)); %#ok<NASGU>
+save(stage,'-struct','data','-v7.3');
+publish_file(stage,path);
+end
+
+function publish_file(stage,path)
+source = java.io.File(stage);
+target = java.io.File(path);
+javaMethod('move','java.nio.file.Files',source.toPath(),target.toPath(), ...
+    javaArray('java.nio.file.CopyOption',0));
+end
+
+function cleanup = lock_extraction(path)
+handle = java.io.RandomAccessFile(path,'rw');
+try
+    channel = handle.getChannel();
+    lock = channel.tryLock();
+    assert(~isempty(lock),'ClinicalPositive:InProgress', ...
+        'Another MATLAB session is using this output.');
+catch ME
+    handle.close();
+    rethrow(ME);
+end
+cleanup = onCleanup(@()release_extraction(handle,lock));
+end
+
+function release_extraction(handle,lock)
+handleCleanup = onCleanup(@()handle.close()); %#ok<NASGU>
+lock.release();
+end
+
+function stamps = stamp_files(paths)
+stamps = cellfun(@file_stamp,paths,'UniformOutput',false);
+end
+
+function stamp = file_stamp(path)
+assert(isfile(path),'ClinicalPositive:Source','Missing extraction input or helper: %s',path);
+entry = dir(path);
+assert(isscalar(entry) && ~entry.isdir,'ClinicalPositive:Source','Expected one file: %s',path);
+stamp = [entry.bytes entry.datenum];
+end
+
+function delete_if_exists(path)
+if isfile(path), delete(path); end
 end
 
 function prior = read_combined_source(datasetFile,D)
